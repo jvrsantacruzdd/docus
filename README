@@ -1,0 +1,179 @@
+DOCUS(1)                    General Commands Manual                   DOCUS(1)
+
+NAME
+       docus - CLI documentation extractor
+
+SYNOPSIS
+       docus.py [OPTIONS] COMMAND
+       ./docus.py [OPTIONS] COMMAND
+       python3 docus.py [OPTIONS] COMMAND
+
+DESCRIPTION
+       docus generates a single unified Markdown document from a CLI tool by
+       recursively invoking --help on the root command and every discovered
+       subcommand.
+
+       On startup docus calls COMMAND --help (falling back to -h), parses the
+       output to discover the names of all subcommands, and repeats the
+       process for each subcommand.  This exploration continues until no more
+       subcommands are found or the maximum depth is reached.  All --help
+       invocations for a given level of the tree are issued concurrently so
+       that even large command trees (git, kubectl, atlas, docker) complete
+       quickly.
+
+       The output document is structured as follows:
+
+         1.  A title heading containing the command name.
+         2.  An Index table that maps every discovered command to its
+             one-line description, with anchor links to each section.
+         3.  One section per command, containing the verbatim --help output
+             inside a fenced code block.
+
+       Repeated content is automatically deduplicated.  Paragraphs longer
+       than 80 characters that appear verbatim in more than one command's
+       help text are included in full only on the first occurrence.
+       Subsequent occurrences are replaced with a reference marker pointing
+       to the command where the paragraph first appeared.  This handles the
+       common pattern of a "Global Flags" or "Environment Variables" section
+       that is reproduced identically in every subcommand's help page.
+
+       docus recognises the following subcommand listing formats:
+
+         Cobra (Go)  "Available Commands:" section, indented list
+         Click       "Commands:" section, indented list
+         git         Three-space-indented column-aligned table
+         npm / yarn  "where <command> is one of: cmd1, cmd2, …" line
+
+OPTIONS
+       -o FILE, --output FILE
+              Write the generated Markdown to FILE.
+              Default: <command>.md in the current directory.
+
+       -d N, --max-depth N
+              Limit recursion to at most N levels of subcommands.  A value
+              of 1 documents only the root command.  Default: 5.
+
+       -w N, --workers N
+              Maximum number of parallel worker threads used during
+              exploration.  Increase for command trees with many sibling
+              subcommands.  Default: 20.
+
+       -t SEC, --timeout SEC
+              Maximum time in seconds allowed for a single --help
+              invocation.  Commands that exceed this limit are included in
+              the output with an error note.  Default: 10.
+
+       --stdout
+              Write the generated Markdown to standard output instead of a
+              file.  Useful for piping to a pager or downstream tool.
+
+       -v, --verbose
+              Print the name of each command as it is explored to standard
+              error.
+
+       -h, --help
+              Show a brief help message and exit.
+
+INVOCATION
+       docus.py is a self-contained script with a #!/usr/bin/env python3
+       shebang and executable permissions, so it can be run directly:
+
+              ./docus.py git
+
+       It can also be called via the interpreter explicitly:
+
+              python3 docus.py git
+
+       To make docus available system-wide without a path prefix, install it
+       into /usr/local/bin (requires sudo) or ~/.local/bin (user-only):
+
+       System-wide:
+
+              sudo cp docus.py /usr/local/bin/docus
+
+       User-only (no sudo required):
+
+              mkdir -p ~/.local/bin
+              cp docus.py ~/.local/bin/docus
+
+       Then ensure the target directory is on your PATH.  For ~/.local/bin,
+       add the following to ~/.zshrc or ~/.bashrc if not already present:
+
+              export PATH="$HOME/.local/bin:$PATH"
+
+       After that, docus git works from any directory.
+
+EXAMPLES
+       Document git (writes git.md in the current directory):
+
+              ./docus.py git
+
+       Document kubectl with verbose output, limit depth to 3:
+
+              ./docus.py -v -d 3 kubectl
+
+       Document atlas, write to a custom file:
+
+              ./docus.py -o atlas-docs.md atlas
+
+       Print documentation to stdout and page through it:
+
+              ./docus.py --stdout docker | less
+
+       Feed documentation directly to an LLM context window:
+
+              ./docus.py --stdout gh | llm -s "explain the gh CLI"
+
+OUTPUT FORMAT
+       The generated file is valid CommonMark / GitHub-Flavored Markdown.
+
+       Headings use the following convention:
+
+         ##   Root command
+         ###  Depth-1 subcommands
+         #### Depth-2 subcommands
+         …and so on, capped at h6.
+
+       Index anchor links are generated by lowercasing the full command
+       name and replacing spaces with hyphens (e.g. "git remote add"
+       becomes "#git-remote-add").  This matches the anchor generated
+       automatically by GitHub when rendering the heading.
+
+       Deduplicated paragraphs are replaced in-situ with a marker of the
+       form:
+
+              [[ duplicate content — see `<first-command>` ]]
+
+       so that readers can locate the canonical copy without the document
+       becoming cluttered with redundant text.
+
+EXIT STATUS
+       0   Documentation was generated successfully.
+       1   The root command was not found or produced no help output.
+
+FILES
+       <command>.md
+              Default output file, written in the current working directory.
+
+NOTES
+       docus.py is a single self-contained file.  It requires Python 3.10 or
+       later and has no external dependencies beyond the standard library.
+
+       Some CLI tools do not list subcommands in a recognised format (for
+       example, tools that use interactive menus or that require positional
+       arguments before showing subcommand lists).  In such cases docus
+       falls back to documenting only the root command.  Use -v to inspect
+       which commands were actually explored.
+
+       Commands that print help to stderr rather than stdout are handled
+       correctly: docus merges both streams before parsing.
+
+       docus is designed to produce LLM-friendly documentation.  A typical
+       workflow is to run docus once, commit the resulting Markdown file to
+       version control or a notes vault, and reference it in LLM prompts
+       instead of asking the model to call --help repeatedly.
+
+SEE ALSO
+       man(1), help(1)
+
+                                 2026-03-02                          DOCUS(1)
