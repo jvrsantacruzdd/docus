@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import docus
-from docus import CommandNode, DocusExtractor, MarkdownGenerator, extract_subcommands
+from docus import CommandNode, DocusExtractor, MarkdownGenerator, RelevanceFilter, extract_subcommands
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +344,118 @@ class TestSubcommandEntryPoint(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Feature: relevance filter scoring
+# ---------------------------------------------------------------------------
+
+class TestRelevanceFilter(unittest.TestCase):
+
+    def test_exact_match_passes(self):
+        f = RelevanceFilter("patch")
+        self.assertTrue(f.is_relevant("Use git patch to apply changes."))
+
+    def test_exact_match_case_insensitive(self):
+        f = RelevanceFilter("patch")
+        self.assertTrue(f.is_relevant("Apply a PATCH to the working tree."))
+
+    def test_stem_variant_patches_passes(self):
+        f = RelevanceFilter("patch")
+        self.assertTrue(f.is_relevant("Applying patches to the repository."))
+
+    def test_stem_variant_patching_passes(self):
+        f = RelevanceFilter("patch")
+        self.assertTrue(f.is_relevant("Patching files in the working directory."))
+
+    def test_unrelated_paragraph_fails(self):
+        f = RelevanceFilter("patch")
+        self.assertFalse(f.is_relevant("Show the commit log with author and date."))
+
+    def test_custom_threshold_respected(self):
+        f = RelevanceFilter("patch", threshold=4.0)
+        # exact match scores 3.0, below new threshold
+        self.assertFalse(f.is_relevant("Apply a patch to the tree."))
+
+    def test_short_unrelated_words_ignored(self):
+        f = RelevanceFilter("patch")
+        # words shorter than 4 chars are skipped in difflib check
+        self.assertFalse(f.is_relevant("run add rm set git log ref tag"))
+
+
+# ---------------------------------------------------------------------------
+# Feature: --like filter in MarkdownGenerator
+# ---------------------------------------------------------------------------
+
+_PATCH_PARA = (
+    "  -p, --patch\n"
+    "        Interactively choose hunks of patch between the index and the\n"
+    "        work tree and add them to the index. This gives the user a\n"
+    "        chance to review the difference before adding modified contents\n"
+    "        to the index.\n"
+)
+_UNRELATED_PARA = (
+    "  -n, --dry-run\n"
+    "        Don't actually add the file(s), just show if they exist and/or\n"
+    "        will be ignored.\n"
+)
+_ROOT_PARA = "mycli — a tool for managing things in the repository environment.\n"
+
+
+class TestLikeFilter(unittest.TestCase):
+
+    def _root_with_sub(self, sub_help: str) -> CommandNode:
+        root = CommandNode(path=["mycli"], depth=0, help_text=_ROOT_PARA)
+        child = CommandNode(path=["mycli", "add"], depth=1, help_text=sub_help)
+        root.subcommands.append(child)
+        return root
+
+    def test_relevant_paragraph_included(self):
+        root = self._root_with_sub(_PATCH_PARA)
+        rf = RelevanceFilter("patch")
+        md = MarkdownGenerator(root, relevance=rf).generate()
+        self.assertIn("patch", md.lower())
+
+    def test_unrelated_paragraph_excluded(self):
+        # sub only has unrelated content → node filtered out
+        root = self._root_with_sub(_UNRELATED_PARA)
+        rf = RelevanceFilter("patch")
+        md = MarkdownGenerator(root, relevance=rf).generate()
+        self.assertNotIn("`mycli add`", md)
+
+    def test_root_section_always_present(self):
+        root = self._root_with_sub(_UNRELATED_PARA)
+        rf = RelevanceFilter("patch")
+        md = MarkdownGenerator(root, relevance=rf).generate()
+        self.assertIn("# mycli", md)
+
+    def test_index_contains_only_relevant_nodes(self):
+        root = CommandNode(path=["mycli"], depth=0, help_text=_ROOT_PARA)
+        root.subcommands.append(
+            CommandNode(path=["mycli", "add"], depth=1, help_text=_PATCH_PARA)
+        )
+        root.subcommands.append(
+            CommandNode(path=["mycli", "log"], depth=1, help_text=_UNRELATED_PARA)
+        )
+        rf = RelevanceFilter("patch")
+        md = MarkdownGenerator(root, relevance=rf).generate()
+        self.assertIn("`mycli add`", md)
+        self.assertNotIn("`mycli log`", md)
+
+    def test_no_like_gives_full_output(self):
+        root = CommandNode(path=["mycli"], depth=0, help_text=_ROOT_PARA)
+        root.subcommands.append(
+            CommandNode(path=["mycli", "add"], depth=1, help_text=_PATCH_PARA)
+        )
+        root.subcommands.append(
+            CommandNode(path=["mycli", "log"], depth=1, help_text=_UNRELATED_PARA)
+        )
+        md_full = MarkdownGenerator(root).generate()
+        md_like = MarkdownGenerator(root, relevance=RelevanceFilter("patch")).generate()
+        # Full output has more content than filtered
+        self.assertGreater(len(md_full), len(md_like))
+        # Full output contains both subcommands
+        self.assertIn("`mycli log`", md_full)
+
+
+# ---------------------------------------------------------------------------
 # Parallel runner
 # ---------------------------------------------------------------------------
 
@@ -354,6 +466,8 @@ _TEST_CLASSES = [
     TestDocumentStructure,
     TestDeduplication,
     TestSubcommandEntryPoint,
+    TestRelevanceFilter,
+    TestLikeFilter,
 ]
 
 if __name__ == "__main__":

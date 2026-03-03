@@ -10,6 +10,7 @@ more than one command are deduplicated with a reference link.
 
 import argparse
 import concurrent.futures
+import difflib
 import hashlib
 import re
 import subprocess
@@ -306,6 +307,74 @@ def _para_hash(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Relevance filter
+# ---------------------------------------------------------------------------
+
+
+class RelevanceFilter:
+    """Score paragraphs for relevance to a search term.
+
+    Three additive signals:
+      - exact word-boundary match: 3.0
+      - stem/morphological variant:  2.0
+      - difflib character similarity: ratio × 1.0
+
+    A paragraph is relevant if its total score >= threshold (default 1.5).
+    """
+
+    _DEFAULT_THRESHOLD = 1.5
+
+    def __init__(self, term: str, threshold: float = _DEFAULT_THRESHOLD) -> None:
+        self.term = term.lower()
+        self.threshold = threshold
+        self._stems = self._build_stems(self.term)
+        self._exact_re = re.compile(
+            r"\b" + re.escape(self.term) + r"\b", re.IGNORECASE
+        )
+        self._stem_res = [
+            re.compile(r"\b" + re.escape(s) + r"\b", re.IGNORECASE)
+            for s in self._stems
+            if s != self.term
+        ]
+
+    @staticmethod
+    def _build_stems(term: str) -> list[str]:
+        stems = [term]
+        stems.append(term + "s")
+        stems.append(term + "es")
+        stems.append(term + "ing")
+        stems.append(term + "ed")
+        stems.append(term + "er")
+        # If term ends in 'e', drop it before adding -ing/-ed
+        if term.endswith("e"):
+            base = term[:-1]
+            stems.append(base + "ing")
+            stems.append(base + "ed")
+        return list(dict.fromkeys(stems))  # preserve order, dedupe
+
+    def score(self, text: str) -> float:
+        if self._exact_re.search(text):
+            return 3.0
+        total = 0.0
+        for stem_re in self._stem_res:
+            if stem_re.search(text):
+                total += 2.0
+                break  # count stem signal once
+        words = re.findall(r"[a-zA-Z]{4,}", text)
+        for word in words:
+            ratio = difflib.SequenceMatcher(
+                None, self.term, word.lower()
+            ).ratio()
+            if ratio >= 0.75:
+                total += ratio
+                break  # count difflib signal once
+        return total
+
+    def is_relevant(self, text: str) -> bool:
+        return self.score(text) >= self.threshold
+
+
+# ---------------------------------------------------------------------------
 # Markdown generator
 # ---------------------------------------------------------------------------
 
@@ -316,8 +385,9 @@ class MarkdownGenerator:
     # Minimum paragraph length (chars) to be a deduplication candidate
     _MIN_PARA_LEN = 80
 
-    def __init__(self, root: CommandNode) -> None:
+    def __init__(self, root: CommandNode, relevance: Optional[RelevanceFilter] = None) -> None:
         self.root = root
+        self.relevance = relevance
         # hash -> command that first contains this paragraph
         self._first_seen: dict[str, str] = {}
         # hashes that appear in 2+ different commands
@@ -327,6 +397,8 @@ class MarkdownGenerator:
 
     def generate(self) -> str:
         nodes = list(self._walk(self.root))
+        if self.relevance is not None:
+            nodes = self._filter_nodes(nodes)
         self._scan_duplicates(nodes)
         parts = [
             self._header(),
@@ -335,6 +407,20 @@ class MarkdownGenerator:
         for node in nodes:
             parts.append(self._section(node))
         return "\n".join(parts)
+
+    # --- relevance filtering -------------------------------------------
+
+    def _filter_nodes(self, nodes: list[CommandNode]) -> list[CommandNode]:
+        """Keep root always; keep other nodes if any paragraph is relevant."""
+        kept = []
+        for node in nodes:
+            if node.depth == 0:
+                kept.append(node)
+                continue
+            paras = _split_paragraphs(node.help_text)
+            if any(self.relevance.is_relevant(p) for p in paras):
+                kept.append(node)
+        return kept
 
     # --- traversal -----------------------------------------------------
 
@@ -405,6 +491,18 @@ class MarkdownGenerator:
     def _deduplicated_body(self, node: CommandNode) -> str:
         """Return help text with duplicate paragraphs replaced by references."""
         paras = _split_paragraphs(node.help_text)
+
+        # When relevance filter is active, keep only relevant paragraphs
+        # (plus always the first paragraph of the section for context).
+        if self.relevance is not None:
+            relevant_indices = [
+                i for i, p in enumerate(paras) if self.relevance.is_relevant(p)
+            ]
+            if relevant_indices:
+                indices_to_keep = set(relevant_indices)
+                indices_to_keep.add(0)
+                paras = [p for i, p in enumerate(paras) if i in indices_to_keep]
+
         out: list[str] = []
         for para in paras:
             if len(para.strip()) >= self._MIN_PARA_LEN:
@@ -480,6 +578,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show each command being explored on stderr",
     )
+    p.add_argument(
+        "--like",
+        metavar="TERM",
+        default=None,
+        help="filter output to paragraphs relevant to TERM",
+    )
     return p
 
 
@@ -514,7 +618,8 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    markdown = MarkdownGenerator(root).generate()
+    relevance = RelevanceFilter(args.like) if args.like else None
+    markdown = MarkdownGenerator(root, relevance=relevance).generate()
 
     if args.stdout:
         sys.stdout.write(markdown)
